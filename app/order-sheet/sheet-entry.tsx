@@ -1,9 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { openTestOrderSheet } from "../modules/live-client/order-sheet";
 
+const subscribeToHydration = () => () => {};
+
 export function SheetEntry() {
+  const ready = useSyncExternalStore(subscribeToHydration, () => true, () => false);
   const [state, setState] = useState("");
   const [busy, setBusy] = useState(false);
   return <main className="order-sheet sheet-entry">
@@ -14,7 +17,7 @@ export function SheetEntry() {
     </header>
     <section className="sheet-panel">
       <p>브라우저별 테스트 매장을 사용합니다. 가상의 이름, 연락처, 배송지를 입력하세요.</p>
-      <button className="sheet-primary" type="button" disabled={busy} onClick={async () => {
+      <button className="sheet-primary" type="button" disabled={!ready || busy} onClick={async () => {
         setBusy(true);
         setState("");
         try {
