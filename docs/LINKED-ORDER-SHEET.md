@@ -17,3 +17,4 @@
 
 - `npm run typecheck`, `npm run lint`, `npm run check:architecture`, `npm test`
 - `node tests/order-sheet-http.mjs`로 로그인 없는 진입, 배송지 필드 저장, 견적 변경 거절, 재전송과 재고 1회 차감, 주문서와 관리자 데이터 일치, 매장 간 격리를 검증합니다. 로컬 확인에는 `TEST_ENTRY_URL`에 로컬 스테이징 Worker 주소를 설정합니다.
+- 스테이징에서 Chrome 1280px 데스크톱과 390px 모바일 에뮬레이션으로 상품 필터, 주문 제출, 접수증, 관리자 조회, 배송지 재입력과 저장 삭제를 검증했습니다. 데스크톱에서 카카오 우편번호 검색 결과 선택과 주소 자동입력을 별도로 확인했습니다. 단위 검증 55건과 빌드 결과 렌더링 검증 8건도 통과했습니다.
