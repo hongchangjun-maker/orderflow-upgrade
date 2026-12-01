@@ -22,7 +22,13 @@ export async function openTestSession(request:Request){
   ]);
   const c:LiveContext={db,shop,actor,role:'OWNER',permissions:{testMode:true},origin:new URL(request.url).origin};
   const names=['사과','배','감귤','딸기','샤인머스캣','포도','복숭아','수박','참외','멜론','바나나','오렌지','키위','토마토','방울토마토','감자','고구마','양파','당근','오이'];
-  const form=await saveForm(c,{title:'청과 주문 테스트 · 실제 배송 없음',use_gbn:'Y',shipping_fee:3000,delivery_deliver:'Y',delivery_pickup:'Y',pay_tran:'Y',pay_store:'Y',close_at:expires,notice:'테스트 전용 주문서입니다. 실제 개인정보나 배송 주소를 입력하지 마세요.',items:names.map((iname,i)=>({iname,unit:'박스',cost:10000+i*500,stock:500,disp_gbn:'Y',...(iname==='복숭아'?{imageUrls:['/visuals/products/peach.webp']}:iname==='멜론'?{imageUrls:['/visuals/products/melon.webp']}:{})}))});
+  const form=await saveForm(c,{title:'청과 주문 테스트 · 실제 배송 없음',use_gbn:'Y',shipping_fee:3000,delivery_deliver:'Y',delivery_pickup:'Y',pay_tran:'Y',pay_store:'Y',use_present:'Y',close_at:expires,notice:'테스트 전용 주문서입니다. 실제 개인정보나 배송 주소를 입력하지 마세요.',items:names.map((iname,i)=>({iname,unit:'박스',cost:10000+i*500,stock:iname==='오이'?0:500,disp_gbn:'Y',category:i<10?'제철 과일':i<15?'과일·토마토':'채소',...(iname==='복숭아'?{imageUrls:['/visuals/products/peach.webp']}:iname==='멜론'?{imageUrls:['/visuals/products/melon.webp']}:{})}))});
   for(let i=0;i<3;i++)await createLiveOrder(c,Number(form.int_value1),{cust_name:`테스트 고객 ${i+1}`,mobile:`0100000000${i+1}`,addr:'테스트 주소 · 실제 배송 금지',delivery_gbn:'direct',pay_gbn:'transfer',idempotencyKey:`sample-${shop}-${i}`,items:[{seqno:form.items[i].seqno,qty:i+1},{seqno:form.items[i+3].seqno,qty:1}]});
   return {shop,cookie:`orderflow_staff=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200`};
+}
+
+export async function testSheetPath(shop: string) {
+  const form = await getD1().prepare("SELECT token FROM of_forms WHERE shop=? ORDER BY created_at, id LIMIT 1").bind(shop).first<{ token: string }>();
+  if (!form) throw new LiveError("테스트 주문서를 찾을 수 없습니다.", 404);
+  return `/order-sheet/${form.token}`;
 }

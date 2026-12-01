@@ -45,6 +45,12 @@ export async function createLiveOrder(
   const name = required(input.cust_name ?? input.name, "고객명", 80);
   const cart = cartOf(input.items);
   const idempotency = required(input.idempotencyKey, "중복 방지 식별자", 120);
+  const maxTotal = input.max_total === undefined ? undefined : integer(input.max_total, 0, Number.MAX_SAFE_INTEGER);
+  const extra = {
+    memo: text(input.memo, 1000),
+    postal: text(input.postal, 16),
+    tran_name: text(input.pay_gbn === "transfer" ? input.tran_name : "", 80),
+  };
   const requestHash = await sha256Hex(
     JSON.stringify({
       formId,
@@ -56,6 +62,8 @@ export async function createLiveOrder(
       delivery_gbn: text(input.delivery_gbn ?? "direct"),
       delivery_memo: text(input.delivery_memo ?? input.note, 1000),
       pay_gbn: text(input.pay_gbn??'transfer'),point_used:Number(input.point_used??input.point??0),delivery_seqno:text(input.delivery_seqno),pickup_time:text(input.pickup_time),cash_receipt:text(input.cash_receipt),cash_receipt_no:text(input.cash_receipt_no),ispresent:text(input.ispresent),present_receiver:text(input.present_receiver),present_mobile:text(input.present_mobile),
+      ...(extra.memo || extra.postal || extra.tran_name ? extra : {}),
+      ...(maxTotal === undefined ? {} : { max_total: maxTotal }),
     }),
   );
   const existing = await first(
@@ -115,6 +123,8 @@ export async function createLiveOrder(
   const quote=await quoteOrder(c,formId,input,false,'',detail);
   if(quote.amount!==amount)throw new LiveError("상품 금액이 변경됐습니다. 다시 확인해 주세요.",409,"revision_conflict");
   const {fee,point_used,point_earn_potential,saved_point,adjustment,total}=quote;
+  if (maxTotal !== undefined && total > maxTotal)
+    throw new LiveError("주문 금액이 변경됐습니다. 다시 확인해 주세요.", 409, "quote_changed");
   const key = crypto.randomUUID();
   const data = {
     cust_name: name,
@@ -124,7 +134,9 @@ export async function createLiveOrder(
     delivery_gbn: delivery,
     pay_gbn: quote.pay,
     delivery_memo: text(input.delivery_memo ?? input.note, 1000),
-    memo: "",
+    memo: extra.memo,
+    ...(extra.postal ? { postal: extra.postal } : {}),
+    ...(extra.tran_name ? { tran_name: extra.tran_name } : {}),
     point: point_used,point_used,point_earn_potential,saved_point,adjustment,
     pickup_time:text(input.pickup_time,80),
     iscashreceipt: 'N',

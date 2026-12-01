@@ -73,7 +73,7 @@ function visit(name) {
   done.add(name);
 }
 for (const name of graph.keys()) visit(name);
-for (const directory of ["app/live-ui", "app/workspace", "app/sign-in"])
+for (const directory of ["app/live-ui", "app/workspace", "app/sign-in", "app/order-sheet"])
   for (const file of await readdir(resolve(root, directory))) {
     if (!file.endsWith(".tsx")) continue;
     const source = await readFile(resolve(root, directory, file), "utf8");

@@ -66,6 +66,15 @@ async function publicApiOnce(request: Request) {
       if (request.method === "GET") {
         const detail = await formDetail(c, Number(form.id));
         const shop = obj(parse(form.settings).shop);
+        let category = "";
+        const products = detail.items.flatMap((item) => {
+          if (item.use_yn === "N") return [];
+          if (item.cat_gbn === "CAT") {
+            category = text(item.iname, 120);
+            return [];
+          }
+          return [{ item, category: text(item.category, 120) || category }];
+        });
         return success({
           id: form.id,
           token,
@@ -94,10 +103,10 @@ async function publicApiOnce(request: Request) {
             ...(detail.setting.delivery_pickup === "Y" ? ["pickup"] : []),
             ...(detail.setting.delivery_parcel === "Y" ? ["parcel"] : []),
           ],
-          items: detail.items
-            .filter((i) => i.use_yn !== "N" && i.cat_gbn !== "CAT")
-            .map((i) => ({
+          items: products
+            .map(({ item: i, category }) => ({
               id: i.seqno,
+              category,
               name: i.iname,
               unit: i.unit,
               price: i.cost,

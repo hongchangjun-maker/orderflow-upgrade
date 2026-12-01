@@ -16,6 +16,12 @@ function secureResponse(response: Response, pathname: string): Response {
   headers.set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
   headers.set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests");
+  if (pathname === "/order-sheet" || pathname.startsWith("/order-sheet/")) {
+    headers.set("X-Robots-Tag", "noindex, nofollow");
+    headers.set("Referrer-Policy", "no-referrer");
+    headers.set("Cache-Control", "no-store");
+    headers.set("Content-Security-Policy", `${headers.get("Content-Security-Policy")}; frame-src https://orderflow-korea-postcode-staging.hhongcjun.workers.dev`);
+  }
   if (pathname === "/replica" || pathname.startsWith("/replica/")) {
     headers.set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     headers.set("X-Robots-Tag", "noindex, nofollow");

@@ -88,6 +88,7 @@ export function Workspace() {
             <a href={String(f.url)} target="_blank" rel="noreferrer">
               고객 주문서 열기
             </a>{" "}
+            {typeof f.sheetUrl === "string" && <><a href={f.sheetUrl} target="_blank" rel="noreferrer">새 주문서 열기</a>{" "}</>}
             <small>
               #{String(f.uocode)} · {String(f.order_cnt ?? 0)}건
             </small>
