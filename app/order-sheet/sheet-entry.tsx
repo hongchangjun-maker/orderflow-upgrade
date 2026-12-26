@@ -12,7 +12,8 @@ export function SheetEntry() {
   return <main className="order-sheet sheet-entry">
     <header className="sheet-header">
       <p>ORDERFLOW</p>
-      <h1>상품 주문서 체험</h1>
+      <h1>식품 주문서</h1>
+      <p>7개 카테고리 · 83개 상품 · 배달</p>
       <p>테스트 상품을 주문하고 OrderFlow 관리 화면에서 접수 결과를 확인하세요.</p>
     </header>
     <section className="sheet-panel">

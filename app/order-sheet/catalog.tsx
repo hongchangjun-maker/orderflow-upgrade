@@ -73,7 +73,7 @@ export function Catalog({ items, cart, setQuantity }: {
             {images[0] && <img src={images[0]} alt="" width="64" height="64" loading="lazy" />}
             <div className="sheet-product-info">
               <p>{item.name}</p>
-              <span className="sheet-secondary">{item.unit}</span>
+              <span className="sheet-secondary">{item.unit}</span>{" "}
               <strong>{won(item.price)}</strong>
               {(item.description || Boolean(item.facts?.length) || images.length > 1) && <details>
                 <summary>상품 상세</summary>

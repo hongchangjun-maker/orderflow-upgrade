@@ -25,6 +25,7 @@ const owners = {
   'test-mode':'test-entry-config',
   accounts: "identity",
   forms: "catalog",
+  "market-sheet": "market-catalog-provisioning",
   orders: "orders",
   customers: "ledger-customers",
   operations: "dispatch-schedules",

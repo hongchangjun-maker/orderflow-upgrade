@@ -102,7 +102,7 @@ export async function formList(c: LiveContext) {
     update_date: f.updated_at,
   }));
 }
-export async function saveForm(c: LiveContext, data: Doc, id = 0) {
+export async function saveForm(c: LiveContext, data: Doc, id = 0, uniqueTemplate?: string) {
   const items = rows(data.items);
   if (items.length > 100)
     throw new LiveError("한 주문서의 품목은 최대 100종입니다.", 422);
@@ -122,6 +122,12 @@ export async function saveForm(c: LiveContext, data: Doc, id = 0) {
       sql: string;
       values: unknown[];
     }> = [];
+  if (!id && uniqueTemplate) {
+    checks.push({
+      sql: "NOT EXISTS(SELECT 1 FROM of_forms WHERE shop=? AND json_extract(data,'$.template')=?)",
+      values: [c.shop, uniqueTemplate],
+    });
+  }
   if (!id)
     statements.push(
       c.db

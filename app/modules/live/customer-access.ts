@@ -11,14 +11,14 @@ export async function customerAccessApi(c:LiveContext,path:string,method:string,
   if(path!=='/customers/access-link')return undefined;
   if(method==='DELETE'){await c.db.prepare('UPDATE of_customer_access SET active=0 WHERE shop=? AND mobile=?').bind(c.shop,mobileOf(data.mobile)).run();await audit(c,'customer:access-revoke',text(data.mobile).slice(-4));return{revoked:true};}
   const mobile=mobileOf(data.mobile);const token=crypto.randomUUID().replaceAll('-','');const hash=await sha256Hex(token);
-  const form=data.uocode?await first(c,'SELECT token FROM of_forms WHERE id=? AND shop=?',Number(data.uocode),c.shop):null;
+  const form=data.uocode?await first(c,"SELECT token,json_extract(data,'$.template') AS template FROM of_forms WHERE id=? AND shop=?",Number(data.uocode),c.shop):null;
   if(data.uocode&&!form)throw new LiveError('주문서를 찾을 수 없습니다.',404);
   const pin=text(data.pin)||mobile.slice(-4);if(!/^\d{4,8}$/u.test(pin))throw new LiveError('확인번호는 숫자 4~8자리로 입력해 주세요.',422);
   const expiresAt=new Date(Date.now()+integer(data.days??30,1,90)*86400000).toISOString();
   await c.db.prepare('INSERT INTO of_customer_access(hash,shop,mobile,pin_hash,expires_at) VALUES(?,?,?,?,?)').bind(hash,c.shop,mobile,await sha256Hex(`${hash}:${pin}`),expiresAt).run();
   await audit(c,'customer:access-link',mobile.slice(-4));
   let url=`${c.origin}/customer/${token}`;
-  if(form)url=`${c.origin}/buy/${form.token}?customer=${token}`;
+  if(form)url=`${c.origin}/${form.template==="market-20261201"?"order-sheet":"buy"}/${form.token}?customer=${token}`;
   return {url,token,expiresAt,pinHint:data.pin?'설정한 확인번호':'휴대폰 번호 뒤 4자리'};
 }
 export async function customerProfile(db:D1Database,request:Request,token:string,data?:Doc){

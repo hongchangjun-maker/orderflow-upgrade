@@ -7,6 +7,7 @@ import {saveForm} from './forms';
 import {createLiveOrder} from './orders';
 import {now,type LiveContext} from './store';
 import {publicTestEnabled} from './test-mode';
+import {marketSheet} from './market-sheet';
 export async function openTestSession(request:Request){
   if(!publicTestEnabled())throw new LiveError('운영 환경에서는 테스트 접속을 만들 수 없습니다.',404);
   if(request.headers.get('x-orderflow-request')!=='1'||request.headers.get('origin')!==new URL(request.url).origin)throw new LiveError('허용되지 않은 요청입니다.',403);
@@ -27,7 +28,17 @@ export async function openTestSession(request:Request){
   return {shop,cookie:`orderflow_staff=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200`};
 }
 
-export async function testSheetPath(shop: string) {
+export async function testSheetPath(shop: string, origin: string) {
+  if (!publicTestEnabled()) throw new LiveError("테스트 접속이 종료되었습니다.", 404);
+  const db = getD1();
+  const owner = await db.prepare("SELECT owner, created_at FROM of_shops WHERE id=?").bind(shop).first<{owner:string;created_at:string}>();
+  if (!owner || owner.owner !== `test-${shop}@orderflow.invalid`) throw new LiveError("테스트 매장이 아닙니다.", 403);
+  const expires = new Date(Date.parse(owner.created_at) + 12 * 3600000).toISOString();
+  const result = await marketSheet({db,shop,actor:owner.owner,role:"OWNER",permissions:{testMode:true},origin}, expires);
+  return result.path;
+}
+
+export async function produceSheetPath(shop: string) {
   const form = await getD1().prepare("SELECT token FROM of_forms WHERE shop=? ORDER BY created_at, id LIMIT 1").bind(shop).first<{ token: string }>();
   if (!form) throw new LiveError("테스트 주문서를 찾을 수 없습니다.", 404);
   return `/order-sheet/${form.token}`;
