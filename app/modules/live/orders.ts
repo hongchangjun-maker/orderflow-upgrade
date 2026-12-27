@@ -32,7 +32,9 @@ import {
 } from "./store";
 export type TransferBatch = {
   statements:D1PreparedStatement[];
-  checks:{sql:string;values:unknown[]}[];
+  buyers:Set<string>;
+  products:Set<number>;
+  carts:Map<string,string[]>;
 };
 export async function createLiveOrder(
   c: LiveContext,
@@ -167,11 +169,24 @@ export async function createLiveOrder(
   if(quote.pay==='prepay')statements.push(c.db.prepare("UPDATE of_orders SET ispaid='Y' WHERE key=?").bind(key));
   // One statement for the cart, retaining each row's stock trigger. Avoid 20+
   // separate D1 result serializations for a normal produce order.
-  statements.push(c.db.prepare("INSERT INTO of_order_items(order_id,item_id,name,unit,quantity,price) SELECT (SELECT id FROM of_orders WHERE key=?),json_extract(value,'$.id'),json_extract(value,'$.name'),json_extract(value,'$.unit'),json_extract(value,'$.qty'),json_extract(value,'$.price') FROM json_each(?)").bind(key,JSON.stringify(items)));
+  if(!intake?.batch)statements.push(c.db.prepare("INSERT INTO of_order_items(order_id,item_id,name,unit,quantity,price) SELECT (SELECT id FROM of_orders WHERE key=?),json_extract(value,'$.id'),json_extract(value,'$.name'),json_extract(value,'$.unit'),json_extract(value,'$.qty'),json_extract(value,'$.price') FROM json_each(?)").bind(key,JSON.stringify(items)));
   // Never report a committed order as failed merely because a later audit write
   // was throttled. Order, inventory, ledgers and seller notification commit once.
   statements.push(c.db.prepare("INSERT INTO of_changes(shop,kind,entity,actor,created_at) VALUES(?,'order:new',?,?,?)").bind(c.shop,key,c.actor,time));
   statements.push(...wait,...done);
+  if(intake?.batch){
+    const group=intake.batch;
+    group.buyers.add(mobile);
+    for(const line of cart)group.products.add(line.id);
+    const lines=JSON.stringify(items.map(i=>[i.id,i.name,i.unit,i.qty,i.price]));
+    const keys=group.carts.get(lines)??[];
+    keys.push(key);
+    group.carts.set(lines,keys);
+    group.statements.push(...statements);
+    const selected=new Map(items.map(row=>[row.id,row.qty]));
+    for(const item of detail.items) item.stock=Number(item.stock)-(selected.get(Number(item.seqno))??0);
+    return {key,replayed:false};
+  }
   let orderNo:unknown;
   try {
     const checks = [
@@ -185,16 +200,6 @@ export async function createLiveOrder(
       },
       ...leaseGuard,
     ];
-    if(intake?.batch){
-      intake.batch.checks.push(...checks,{
-        sql:"NOT EXISTS(SELECT 1 FROM of_records WHERE shop=? AND kind='customer-block' AND deleted=0 AND json_extract(data,'$.mobile')=?)",
-        values:[c.shop,mobile]
-      });
-      intake.batch.statements.push(...statements);
-      const selected=new Map(items.map(row=>[row.id,row.qty]));
-      for(const item of detail.items) item.stock=Number(item.stock)-(selected.get(Number(item.seqno))??0);
-      return {key,replayed:false};
-    }
     const result=await transaction(c,statements,checks);
     orderNo=obj(result[3+leaseGuard.length].results[0]).id;
   } catch (error) {

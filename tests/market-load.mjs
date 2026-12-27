@@ -28,6 +28,7 @@ const hooks = registerHooks({
   },
 });
 const { saveForm, formDetail } = await import("../app/modules/live/forms.ts");
+const {admissionForm}=await import("../app/modules/live/admission.ts");
 const { quoteOrder,quoteSnapshot,quoteFromSnapshot } = await import("../app/modules/live/order-quote.ts");
 const { ordersApi } = await import("../app/modules/live/orders.ts");
 const { enqueue, drain, lookup, publicTicket, resumeIntakes } = await import("../app/modules/live/order-intake.ts");
@@ -88,7 +89,9 @@ function database() {
 
 const products = 150;
 const firstProductStock = 50;
-const quantity = (round, participant, item) => round % 3 === 0 ?
+// Distinct combinations for 1,000 buyers exercise the unshared cart path.
+const quantity = (round, participant, item) => round===12 ?
+  1+((participant >> (item%10))&1) : round % 3 === 0 ?
   1 + (participant + item) % 3 : 1;
 
 async function burst(count, round, policy = "") {
@@ -189,6 +192,13 @@ async function burst(count, round, policy = "") {
       assert.equal(row.fee, 0);
     }
     assert.equal(scalar("SELECT count(*) n FROM of_order_items"), lines);
+    if(round===12){
+      const lineItems=db.prepare("SELECT item_id,quantity FROM of_order_items WHERE order_id=? ORDER BY item_id");
+      for(const [n,row] of saved.entries()){
+        const expectedLines=submitted[n].items.map(i=>[i.seqno,i.qty]).sort((a,b)=>a[0]-b[0]);
+        assert.deepEqual(lineItems.all(row.id).map(i=>[i.item_id,i.quantity]),expectedLines);
+      }
+    }
     assert.equal(scalar("SELECT sum(amount) n FROM of_orders"), amount);
     assert.equal(scalar("SELECT count(*) n FROM of_waitlist"), policy === "wait" ? count-firstProductStock : 0);
     assert.equal(scalar("SELECT count(*) n FROM of_intake WHERE payload IS NOT NULL"), 0);
@@ -227,8 +237,59 @@ async function burst(count, round, policy = "") {
   }
 }
 
+async function simultaneousEdit() {
+  const {db,buyer,owner}=database();
+  try {
+    const form=await saveForm(owner,{title:"동시 변경",use_gbn:"Y",items:[
+      {iname:"우선 상품",cost:1000,stock:40},{iname:"추가 상품",cost:500,stock:40}
+    ],pay_tran:"Y",delivery_deliver:"Y",shipping_fee:0});
+    const id=form.uocode;
+    const token=(await formDetail(buyer,id)).setting.token;
+    const hint=await admissionForm(buyer.db,token);
+    const gate={token,revision:hint.revision,fingerprint:"isolated-synthetic-buyer"};
+    const order=(n)=>({cust_name:"검증",mobile:"0100000"+String(n).padStart(4,"0"),addr:"가상주소",
+      consent:true,idempotencyKey:crypto.randomUUID(),items:[{seqno:form.items[0].seqno,qty:1}],max_total:1000});
+    const admit=input=>enqueue(buyer,id,input,false,gate);
+    const count=table=>db.prepare("SELECT count(*) n FROM "+table).get().n;
+    db.prepare("UPDATE of_forms SET revision=revision+1,data=json_set(data,'$.paused',json('true')) WHERE id=?").run(id);
+    await assert.rejects(admit(order(0)),{status:409});
+    assert.equal(count("of_intake"),0);
+    assert.equal(count("of_submissions"),0);
+    db.prepare("UPDATE of_forms SET revision=revision+1,data=json_remove(data,'$.paused') WHERE id=?").run(id);
+    const first=order(1);
+    const ticket=await admit(first);
+    assert.equal((await admit(first)).ticket,ticket.ticket);
+    gate.revision=(await admissionForm(buyer.db,token)).revision;
+    for(let n=2;n<=29;n++)await admit(order(n));
+    assert.equal(count("of_submissions"),30);
+    await assert.rejects(admit(order(30)),{status:429});
+    assert.equal(count("of_intake"),29);
+    // A seller changes the price after the lease and snapshot, before commit.
+    const batch=buyer.db.batch;
+    let conflict=false;
+    buyer.db.batch=statements=>{
+      if(!conflict&&statements.length>10){
+        conflict=true;
+        db.prepare("UPDATE of_items SET price=1100,revision=revision+1 WHERE id=?").run(form.items[0].seqno);
+      }
+      return batch(statements);
+    };
+    await drain(buyer,id);
+    assert.ok(conflict);
+    assert.equal(count("of_orders"),0);
+    assert.equal(count("of_order_items"),0);
+    assert.equal((await lookup(buyer,id,first.idempotencyKey)).code,"quote_changed");
+    assert.equal((await formDetail(owner,id)).items[0].stock,40);
+    assert.equal(count("of_guards"),0);
+    console.log("PASS admission revision, pause, retry, 30/min gate, mid-commit repricing rollback");
+  } finally { db.close(); }
+}
 console.log("Local SQLite only. Serialized queue admission before drain. No HTTP or remote D1 measurements.");
-if (process.argv.includes("--smoke")) {
+await simultaneousEdit();
+if(process.argv.includes("--extended")){
+  await burst(1000,12);
+  for(const policy of ["strict","available","wait"])await burst(1000,13,policy);
+} else if (process.argv.includes("--smoke")) {
   await burst(12, 3);
   await burst(53, 2, "wait");
 } else {

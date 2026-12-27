@@ -1,5 +1,6 @@
 import { waitUntil } from "cloudflare:workers";
-import { enqueue,lookup,drain,publicTicket } from "./order-intake";
+import {admissionForm,noteOpenForm} from "./admission";
+import { enqueue,lookup,drain,publicTicket,groupSize } from "./order-intake";
 import { marketTimes,catalogState } from "./catalog-rules";
 import { getD1 } from "../../lib/data";
 import { scopedFingerprint } from "../../lib/security";
@@ -22,15 +23,18 @@ import { now, parse, transaction, type LiveContext } from "./store";
 export async function publicApi(request: Request) {
   // Retry only read-only previews/status or admissions protected by durable
   // request IDs. Never replay arbitrary uploads, payments or seller mutations.
-  const safeOrder=request.method==='POST'&&/^\/api\/live-public\/form\/[a-f\d]{32}(?:\/(?:enqueue|recover|quote))?$/u.test(new URL(request.url).pathname);
+  const path=new URL(request.url).pathname;
+  const safeOrder=request.method==='POST'&&/^\/api\/live-public\/form\/[a-f\d]{32}(?:\/(?:enqueue|recover|quote))?$/u.test(path);
+  const receiptRead=request.method==='GET'&&/^\/api\/live-public\/receipt\/[a-f\d-]{36}$/u.test(path);
   for(let attempt=0;;attempt++){
     const response=await publicApiOnce(safeOrder?request.clone() as Request:request);
-    if(!safeOrder||response.status!==503||attempt>=2){
+    if((!safeOrder&&!receiptRead)||response.status!==503||attempt>=2){
       if(attempt)response.headers.set("X-OrderFlow-Retries",String(attempt));
       return response;
     }
     await response.body?.cancel();
-    await new Promise(resolve=>setTimeout(resolve,12000+attempt*3000+Math.floor(Math.random()*6000)));
+    const base=attempt===0?900:4500;
+    await new Promise(resolve=>setTimeout(resolve,base+Math.floor(Math.random()*base*2)));
   }
 }
 async function publicApiOnce(request: Request) {
@@ -57,13 +61,15 @@ async function publicApiOnce(request: Request) {
       if(recovery&&!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(requestId))throw new LiveError("접수 확인 번호를 확인해 주세요.",422);
       const recovered=recovery ? await publicTicket(db,token,requestId) : undefined;
       const quote=parts[2]==="quote"&&request.method==="POST";
-      const form:Doc|null = recovered ? {id:recovered.formId,shop:recovered.shop} : quote ? await quoteSnapshot(db,token,data) : await db
+      const admission=parts[2]==="enqueue"&&request.method==="POST";
+      const form:Doc|null = recovered ? {id:recovered.formId,shop:recovered.shop} : admission ? await admissionForm(db,token) : quote ? await quoteSnapshot(db,token,data) : await db
         .prepare(
           "SELECT f.*,s.name,s.settings FROM of_forms f JOIN of_shops s ON s.id=f.shop WHERE f.token=? AND f.active=1",
         )
         .bind(token)
         .first<Doc>();
       if (!form) throw new LiveError("마감되었거나 없는 주문서입니다.", 404);
+      if(quote||request.method==="GET")noteOpenForm(token,form);
       const c: LiveContext = {
         db,
         shop: String(form.shop),
@@ -75,13 +81,13 @@ async function publicApiOnce(request: Request) {
       const formId=Number(form.id);
       const processQueue=async()=>{
         const started=Date.now();
-        for(let n=0;n<8&&Date.now()-started<14000;n++){
-          if(await drain(c,formId)<16)break;
+        for(let n=0;n<3&&Date.now()-started<14000;n++){
+          if(await drain(c,formId)<groupSize)break;
         }
       };
       if(recovered){
         const {state}=recovered;
-        if(state?.pending&&state.position<=16)waitUntil(processQueue());
+        if(recovered.idle&&state?.pending&&state.position<=8)waitUntil(processQueue());
         return success(state??{});
       }
       const customer=await verifiedCustomer(db,request,c.shop);
@@ -159,7 +165,7 @@ async function publicApiOnce(request: Request) {
         request,
         `live-order:${token}:${text(data.mobile ?? data.phone)}`,
       );
-      const gate = await db
+      const gate = admission ? null : await db
         .prepare(
           "INSERT INTO of_submissions(fingerprint,created_at) SELECT ?,? WHERE (SELECT COUNT(*) FROM of_submissions WHERE fingerprint=? AND created_at>?)<30",
         )
@@ -170,7 +176,7 @@ async function publicApiOnce(request: Request) {
           new Date(Date.now() - 60000).toISOString(),
         )
         .run();
-      if (!gate.meta.changes)
+      if (gate&&!gate.meta.changes)
         throw new LiveError(
           "요청이 많습니다. 잠시 후 다시 시도해 주세요.",
           429,
@@ -179,7 +185,7 @@ async function publicApiOnce(request: Request) {
       if(parts[2]==="enqueue"||settings.template==="market-20261201"||data.stock_policy==="wait"){
         if(parts[2]==="enqueue"&&!/^[a-f0-9-]{36}$/iu.test(requestId))throw new LiveError("접수 식별자가 올바르지 않습니다.",422);
         if(settings.paused===true||catalogState(settings).status!=="LIVE")throw new LiveError("주문 접수 기간이 아닙니다.",409);
-        const ticket=await enqueue(c,formId,data);
+        const ticket=await enqueue(c,formId,data,false,admission?{token,revision:Number(form.revision),fingerprint}:undefined);
         if(parts[2]==="enqueue"){
           // A single head starts the drain. Followers use their position
           // to stagger reads instead of each starting another writer.
@@ -205,11 +211,17 @@ async function publicApiOnce(request: Request) {
       const key = parts[1];
       if (!/^[a-f\d-]{36}$/u.test(key))
         throw new LiveError("유효하지 않은 주문 확인 링크입니다.", 404);
-      const order = await db
-        .prepare(
-          "SELECT o.*,s.name shop_name FROM of_orders o JOIN of_shops s ON s.id=o.shop WHERE o.key=?",
-        )
-        .bind(key)
+      // The status, total and lines must describe the same revision. A
+      // refresh with an unchanged revision skips the line scan altogether.
+      const order = await db.prepare(`
+          SELECT o.id,o.shop,o.amount,o.fee,o.data,o.status,o.ispaid,o.revision,o.created_at,s.name shop_name,
+            CASE WHEN ?=1 AND CAST(o.revision AS TEXT)<>? THEN (
+              SELECT json_group_array(json_object('name',i.name,'unit',i.unit,'quantity',i.quantity,'price',i.price))
+              FROM of_order_items i WHERE i.order_id=o.id
+            ) END AS lines
+          FROM of_orders o JOIN of_shops s ON s.id=o.shop WHERE o.key=?
+        `)
+        .bind(request.method==="GET"?1:0,url.searchParams.get("revision")??"",key)
         .first<Doc>();
       if(!order&&request.method==="GET"){
         const waiting=await db.prepare("SELECT w.title,w.qty,w.state,s.name FROM of_waitlist w JOIN of_shops s ON w.shop=s.id WHERE receipt=? ORDER BY w.id").bind(key).all<Doc>();
@@ -229,22 +241,15 @@ async function publicApiOnce(request: Request) {
         return success({ url: `/contact/${room.token}` });
       }
       const info=parse(order.data);
-      const unchanged=url.searchParams.get("revision")===String(order.revision);
-      const items = unchanged?{results:undefined}:await db
-        .prepare(
-          "SELECT name,unit,quantity,price FROM of_order_items WHERE order_id=?",
-        )
-        .bind(order.id)
-        .all();
       return success({
         revision:order.revision,excluded:info.excluded,waiting:info.waiting, ticket:info.ticket,
         orderNo: order.id,
         status: order.status,
         ispaid: order.ispaid,
-        total: amountDue({...order,data:parse(order.data)}),
+        total: amountDue({...order,data:info}),
         shopName: order.shop_name,
         createdAt: order.created_at,
-        items: items.results,
+        items: order.lines==null ? undefined : JSON.parse(String(order.lines)),
       });
     }
     if (parts[0] === "chat") {

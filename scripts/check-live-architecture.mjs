@@ -27,6 +27,7 @@ const owners = {
   forms: "catalog",
   "market-desk":"seller-workflow",
   "order-intake":"ordered-intake",
+  admission:"atomic-admission",
   "market-sheet": "market-catalog-provisioning",
   orders: "orders",
   customers: "ledger-customers",

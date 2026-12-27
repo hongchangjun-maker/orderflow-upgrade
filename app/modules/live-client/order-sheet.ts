@@ -69,6 +69,8 @@ export async function submitSheet(token:string,input:unknown,onPosition?:(positi
   const id=(input as {idempotencyKey:string}).idempotencyKey;
   let delay=400;
   let accepted=false;
+  let previousPosition=-1;
+  let stalled=0;
   for(let turn=0;turn<160;turn++){
     try{
       const state=accepted ? await recoverSheet(token,id) : await liveRequest<{key?:string,pending?:boolean,error?:string,position?:number}>(path(token)+"/enqueue",input);
@@ -78,7 +80,10 @@ export async function submitSheet(token:string,input:unknown,onPosition?:(positi
         accepted=true;
         if(state.position){
           onPosition?.(state.position);
-          if(state.position>32)delay=Math.max(delay,Math.min(6000,state.position*20));
+          // Space out the tail, then shorten the interval as the head approaches.
+          stalled=state.position===previousPosition ? stalled+1 : 0;
+          previousPosition=state.position;
+          delay=Math.min(6400,Math.max(420,state.position*13,stalled*750));
         }
       }
     }catch(error){
@@ -90,7 +95,7 @@ export async function submitSheet(token:string,input:unknown,onPosition?:(positi
         accepted=Boolean(result?.pending);
       }
     }
-    await new Promise(resolve=>setTimeout(resolve,delay+Math.random()*delay));
+    await new Promise(resolve=>setTimeout(resolve,delay*(1+Math.random()*0.65)));
     delay=Math.min(6000,delay*1.55);
   }
   throw new Error("처리 대기 중입니다. 같은 화면에서 접수 여부를 확인해 주세요.");

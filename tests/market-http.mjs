@@ -45,8 +45,9 @@ const inputs=Array.from({length:n},(_,i)=>({...order(i),stock_policy:scarce?'wai
 if(process.env.MARKET_JOURNEY==="1"){
   assert.equal(scarce,false);
   const {journey}=await import("./market-journey.mjs");
-  await journey({origin,path,inputs,desk,receipt});
+  const verified=await journey({origin,path,inputs,desk,receipt});
   console.log("PASS round trips",n,"helper retries",retries);
+  if(process.env.MARKET_SELLER==="1")await checkSeller(verified.first,verified.index);
   process.exit(0);
 }
 const started=performance.now(),elapsed=()=>Math.round(performance.now()-started);
@@ -107,13 +108,20 @@ if(scarce){
   console.log('PASS shortage',n,snapshot.waiting.length);
   process.exit(0);
 }
-const first=ordered[0], key=first.key;
+await checkSeller(ordered[0],byTicket[0].i);
+async function checkSeller(first,index){
+const key=first.key;
 const r=await receipt(key);
 assert.equal(r.items.length,150);assert.equal(r.total,161175);
-assert.equal((await status(inputs[byTicket[0].i])).key,key);
+const changedPath="/api/live-public/receipt/"+key+"?revision="+r.revision;
+assert.equal((await api(changedPath)).data.items,undefined);
+assert.equal((await status(inputs[index])).key,key);
 await action("pack",{key,worker:"포장1",packed:true});
 assert.equal(model.orders.find(o=>o.key===key).packed,true);
-await action("paid",{keys:[key]});assert.equal((await receipt(key)).ispaid,'Y');
+await action("paid",{keys:[key]});
+const paidReceipt=(await api(changedPath)).data;
+assert.equal(paidReceipt.ispaid,'Y');
+assert.equal(paidReceipt.items.length,150);
 const cancel=async key=>{const resp=await fetch(origin+"/api/replica/orders/status",{method:"PUT",headers:{origin,cookie:session.cookie,"content-type":"application/json","x-orderflow-request":"1"},body:JSON.stringify({orders:[{ocodekey:key}],status:"40"})});assert.equal(resp.status,200);};
 await cancel(key);
 assert.equal((await receipt(key)).status,"40");
@@ -134,3 +142,4 @@ await api(path,undefined,null,0,404);
 await action("resume");
 assert.equal((await api(path)).data.items.length,150);
 console.log("PASS seller → stock, FIFO, receipt, pack, payment, cancellation, waitlist, reopening",n,retries);
+}

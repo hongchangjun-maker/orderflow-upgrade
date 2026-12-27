@@ -102,6 +102,7 @@ export async function journey({origin,path,inputs,desk,receipt}) {
     const sorted=snapshot.orders.slice().sort((a,b)=>a.no-b.no);
     const indexes=inputs.map((_,i)=>i).sort((a,b)=>tickets.get(inputs[a].idempotencyKey)-tickets.get(inputs[b].idempotencyKey));
     assert.ok(sorted.every((order,i)=>order.mobile===inputs[indexes[i]].mobile && order.key===results[indexes[i]].value && order.amount===161175));
+    return {first:sorted[0],index:indexes[0]};
   } finally {
     done=true;
     globalThis.fetch=original;

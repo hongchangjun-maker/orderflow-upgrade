@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-const base="https://orderflow-korea-upgrade-staging.hhongcjun.workers.dev";
+const base=process.env.TEST_ENTRY_URL??"https://orderflow-korea-upgrade-staging.hhongcjun.workers.dev";
+assert.ok(/^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/u.test(base)||base==="https://orderflow-korea-upgrade-staging.hhongcjun.workers.dev");
 async function api(path,body,cookie){
  const r=await fetch(base+path,{method:body?"POST":"GET",headers:{origin:base,"x-orderflow-request":"1","content-type":"application/json",...(cookie?{cookie}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(30000)});
  const d=await r.json();
