@@ -49,8 +49,8 @@ export function cartOf(input: unknown) {
       (merged.get(id) ?? 0) + integer(item.qty ?? item.quantity, 1, 9999),
     );
   }
-  if (!merged.size || merged.size > 100)
-    throw new LiveError("상품을 1~100종 선택해 주세요.", 422);
+  if (!merged.size || merged.size > 300)
+    throw new LiveError("상품을 1~300종 선택해 주세요.", 422);
   return [...merged].map(([id, qty]) => ({ id, qty: integer(qty, 1, 9999) }));
 }
 export function itemOf(input: unknown): Doc & {

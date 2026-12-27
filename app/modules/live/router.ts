@@ -12,13 +12,33 @@ import { integer, LiveError, obj, text, type Doc } from "./domain";
 import { formList, formsApi, saveForm } from "./forms";
 import { mediaApi, upload } from "./media";
 import { operationsApi } from "./operations";
+import { marketDesk } from './market-desk';
 import { ordersApi } from "./orders";
+import { OrderExport } from "./order-export";
 import { first, list, query } from "./store";
-export const success = (data: unknown) =>
-  Response.json(
+function* exportBody(data: OrderExport) {
+  yield '{"success":true,"data":';
+  yield* data.chunks();
+  yield '}';
+}
+export const success = (data: unknown) => {
+  if (data instanceof OrderExport) {
+    const body = exportBody(data);
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const next = body.next();
+        if (next.done) controller.close();
+        else controller.enqueue(encoder.encode(next.value));
+      },
+      cancel() { body.return(undefined); },
+    }), { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  }
+  return Response.json(
     { success: true, data },
     { headers: { "Cache-Control": "no-store" } },
   );
+};
 export function failure(error: unknown) {
   if (error instanceof LiveError)
     return Response.json(
@@ -101,6 +121,7 @@ export async function liveApi(request: Request) {
       !mutation &&
       !path.startsWith("/delivery-fee/") &&
       ![
+        "/market-desk",
         "/urlorder-v2/hub",
         "/fee/list",
         "/notice/list",
@@ -157,12 +178,13 @@ export async function liveApi(request: Request) {
       ["/images/upload", "/chat/upload", "/shop-setting/logo"].includes(path) &&
       method === "POST" &&
       request.headers.get("content-type")?.includes("multipart/form-data");
-    const raw = mutation && !isUpload ? await readInput(request) : {};
+    const raw = mutation && !isUpload ? await readInput(request, path==="/market-desk"||path.startsWith("/urlorders/setting/")?1_500_000:65536) : {};
     const data: Doc = { ...Object.fromEntries(url.searchParams), ...obj(raw) };
     if (path === "/login" || path === "/auth/login")
       return await liveLogin(request, data);
     const c = await context(request);
     authorize(c, path, method);
+    if(path==="/market-desk")return success(await marketDesk(c,method,data));
     if (path === "/workspace") {
       const session = await accountsApi(c, "/session", "GET", {});
       return success({

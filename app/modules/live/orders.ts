@@ -30,16 +30,21 @@ import {
   transaction,
   type LiveContext,
 } from "./store";
+export type TransferBatch = {
+  statements:D1PreparedStatement[];
+  checks:{sql:string;values:unknown[]}[];
+};
 export async function createLiveOrder(
   c: LiveContext,
   formId: number,
   input: Doc,
+  intake?: {id:number;lease:number;received:number;batch?:TransferBatch;detail?:Awaited<ReturnType<typeof formDetail>>},
 ) {
-  const detail = await formDetail(c, formId);
+  const detail = intake?.detail ?? await formDetail(c, formId);
   if (detail.setting.use_gbn!=='Y') throw new LiveError("마감된 주문서입니다.", 409);
   const setting = detail.setting;
   const time = now();
-  if (catalogState(setting).status!=='LIVE')
+  if (setting.paused===true || catalogState(setting, new Date(intake?.received ?? Date.now())).status!=='LIVE')
     throw new LiveError("주문 접수 기간이 아닙니다.", 409);
   const mobile = mobileOf(input.mobile ?? input.phone);
   const name = required(input.cust_name ?? input.name, "고객명", 80);
@@ -54,6 +59,7 @@ export async function createLiveOrder(
   const requestHash = await sha256Hex(
     JSON.stringify({
       formId,
+      ...(input.stock_policy==='wait'||input.stock_policy==='available'?{stock_policy:input.stock_policy}:{}),
       mobile,
       name,
       cart: [...cart].sort((a, b) => a.id - b.id),
@@ -66,7 +72,7 @@ export async function createLiveOrder(
       ...(maxTotal === undefined ? {} : { max_total: maxTotal }),
     }),
   );
-  const existing = await first(
+  const existing = intake?.batch ? null : await first(
     c,
     "SELECT * FROM of_orders WHERE form_id=? AND idempotency=?",
     formId,
@@ -77,7 +83,7 @@ export async function createLiveOrder(
       throw new LiveError("같은 식별자로 다른 주문이 제출되었습니다.", 409);
     return { orderNo: existing.id, key: existing.key, replayed: true };
   }
-  const block = await first(
+  const block = intake?.batch ? null : await first(
     c,
     "SELECT id FROM of_records WHERE shop=? AND kind='customer-block' AND deleted=0 AND json_extract(data,'$.mobile')=?",
     c.shop,
@@ -88,40 +94,8 @@ export async function createLiveOrder(
       "현재 주문을 접수할 수 없습니다. 매장에 문의해 주세요.",
       403,
     );
-  const items = cart.map((line) => {
-    const row = detail.items.find((i) => Number(i.seqno) === line.id);
-    if (!row || row.use_yn === "N" || row.cat_gbn === "CAT")
-      throw new LiveError("주문할 수 없는 품목입니다.", 422);
-    if (Number(row.stock) < line.qty)
-      throw new LiveError("재고가 부족합니다.", 409, "insufficient_stock");
-    if (
-      (Number(row.item_min_qty) > 0 && line.qty < Number(row.item_min_qty)) ||
-      (Number(row.item_max_qty) > 0 && line.qty > Number(row.item_max_qty))
-    )
-      throw new LiveError(
-        `${row.iname}의 주문 수량 범위를 확인해 주세요.`,
-        422,
-      );
-    return {
-      ...line,
-      price: Number(row.cost),
-      name: String(row.iname),
-      unit: String(row.unit),
-    };
-  });
-  const amount = items.reduce((sum, i) => sum + i.price * i.qty, 0);
-  if (amount < Number(setting.min_order_amount ?? 0))
-    throw new LiveError("최소 주문 금액보다 적습니다.", 422);
-  const delivery = text(input.delivery_gbn ?? "direct");
-  if (
-    !["direct", "pickup", "parcel"].includes(delivery) ||
-    (delivery === "pickup" && setting.delivery_pickup !== "Y") ||
-    (delivery === "direct" && setting.delivery_deliver === "N") ||
-    (delivery === "parcel" && setting.delivery_parcel !== "Y")
-  )
-    throw new LiveError("선택할 수 없는 배송 방법입니다.", 422);
-  const quote=await quoteOrder(c,formId,input,false,'',detail);
-  if(quote.amount!==amount)throw new LiveError("상품 금액이 변경됐습니다. 다시 확인해 주세요.",409,"revision_conflict");
+  const quote=await quoteOrder(c,formId,input,false,'',detail,intake?.batch?{}:undefined);
+  const {items,amount,delivery}=quote;
   const {fee,point_used,point_earn_potential,saved_point,adjustment,total}=quote;
   if (maxTotal !== undefined && total > maxTotal)
     throw new LiveError("주문 금액이 변경됐습니다. 다시 확인해 주세요.", 409, "quote_changed");
@@ -149,6 +123,18 @@ export async function createLiveOrder(
   };
   if (delivery !== "pickup" && !data.addr)
     throw new LiveError("배송 주소를 입력해 주세요.", 422);
+  const orderInfo = {...data, excluded:quote.excluded, waiting:input.stock_policy==='wait',ticket:intake?.id};
+  const wait = quote.missing.length && input.stock_policy==='wait' ? [c.db.prepare(
+    "INSERT INTO of_waitlist(shop,form_id,receipt,item_id,qty,title,name,mobile,created_at) SELECT ?,?,?,json_extract(value,'$.id'),json_extract(value,'$.qty'),json_extract(value,'$.name'),?,?,? FROM json_each(?)"
+  ).bind(c.shop,formId,key,name,mobile,time,JSON.stringify(quote.missing))] : [];
+  const done = intake ? [c.db.prepare("UPDATE of_intake SET payload=NULL,actor='',status=200,result=? WHERE id=? AND lease=? AND status=0").bind(JSON.stringify({key,waitOnly:quote.waitOnly}),intake.id,intake.lease)] : [];
+  const leaseGuard = intake ? [{sql:"EXISTS(SELECT 1 FROM of_intake WHERE id=? AND status=0 AND lease=?)",values:[intake.id,intake.lease]}] : [];
+  if (quote.waitOnly && intake?.batch) throw new LiveError('대기 단독 처리',409);
+  if (quote.waitOnly) {
+    if (!intake) throw new LiveError("주문서에서 대기를 신청해 주세요.",422);
+    await transaction(c,[...wait,...done],[...leaseGuard,{sql:"EXISTS(SELECT 1 FROM of_forms WHERE shop=? AND id=? AND active=1 AND revision=?)",values:[c.shop,formId,setting.revision]}]);
+    return {key,waitOnly:true,replayed:false};
+  }
   const statements = [
     c.db
       .prepare(
@@ -170,7 +156,7 @@ export async function createLiveOrder(
         day(),
         amount,
         fee,
-        JSON.stringify(data),
+        JSON.stringify(orderInfo),
         time,
         time,
       ),
@@ -185,9 +171,10 @@ export async function createLiveOrder(
   // Never report a committed order as failed merely because a later audit write
   // was throttled. Order, inventory, ledgers and seller notification commit once.
   statements.push(c.db.prepare("INSERT INTO of_changes(shop,kind,entity,actor,created_at) VALUES(?,'order:new',?,?,?)").bind(c.shop,key,c.actor,time));
+  statements.push(...wait,...done);
   let orderNo:unknown;
   try {
-    const result=await transaction(c, statements, [
+    const checks = [
       {
         sql: "EXISTS(SELECT 1 FROM of_forms WHERE id=? AND shop=? AND active=1 AND revision=?)",
         values: [formId, c.shop, setting.revision],
@@ -196,8 +183,20 @@ export async function createLiveOrder(
         sql: "NOT EXISTS(SELECT 1 FROM json_each(?) x LEFT JOIN of_items i ON i.id=json_extract(x.value,'$.id') WHERE i.id IS NULL OR i.active<>1 OR i.price<>json_extract(x.value,'$.price') OR i.form_id<>? OR i.shop<>?)",
         values: [JSON.stringify(items), formId, c.shop],
       },
-    ]);
-    orderNo=obj(result[3].results[0]).id;
+      ...leaseGuard,
+    ];
+    if(intake?.batch){
+      intake.batch.checks.push(...checks,{
+        sql:"NOT EXISTS(SELECT 1 FROM of_records WHERE shop=? AND kind='customer-block' AND deleted=0 AND json_extract(data,'$.mobile')=?)",
+        values:[c.shop,mobile]
+      });
+      intake.batch.statements.push(...statements);
+      const selected=new Map(items.map(row=>[row.id,row.qty]));
+      for(const item of detail.items) item.stock=Number(item.stock)-(selected.get(Number(item.seqno))??0);
+      return {key,replayed:false};
+    }
+    const result=await transaction(c,statements,checks);
+    orderNo=obj(result[3+leaseGuard.length].results[0]).id;
   } catch (error) {
     const duplicate = await first(
       c,
@@ -241,42 +240,20 @@ export async function ordersApi(
   if (path === "/orders/detail") return orderDetail(c, data.ocodekey);
   if (path === "/orders/status" || path === "/orders/payment") {
     const selected = rows(data.orders);
-    if (!selected.length || selected.length > 100)
-      throw new LiveError("1~100건을 선택해 주세요.", 422);
+    if (!selected.length || selected.length > 1000)
+      throw new LiveError("1~1,000건을 선택해 주세요.", 422);
     const status = path.endsWith("status") ? text(data.status) : null;
     if (status && !["00", "10", "22", "24", "30", "40"].includes(status))
       throw new LiveError("유효하지 않은 상태입니다.", 422);
-    let updated = 0;
-    const statements: D1PreparedStatement[] = [];
-    for (const item of selected) {
-      const key = text(item.ocodekey);
-      const order = await first(
-        c,
-        "SELECT id FROM of_orders WHERE shop=? AND key=?",
-        c.shop,
-        key,
-      );
-      if (!order)
-        throw new LiveError("다른 상점의 주문은 변경할 수 없습니다.", 404);
-      const paid = data.ispaid ?? data.finbank ?? data.paied ?? "Y";
-      statements.push(
-        c.db
-          .prepare(
-            status
-              ? "UPDATE of_orders SET status=?,revision=revision+1,updated_at=? WHERE shop=? AND (id=? OR merged_into=?)"
-              : "UPDATE of_orders SET ispaid=?,revision=revision+1,updated_at=? WHERE shop=? AND (id=? OR merged_into=?)",
-          )
-          .bind(
-            status ?? (paid === "N" ? "N" : "Y"),
-            now(),
-            c.shop,
-            order.id,
-            order.id,
-          ),
-      );
-    }
-    const results = await c.db.batch(statements);
-    updated = results.reduce((n, r) => n + Number(r.meta.changes), 0);
+    const keys=Array.from(new Set(selected.map(o=>text(o.ocodekey))));
+    const packedKeys=JSON.stringify(keys);
+    const filter="SELECT id FROM of_orders WHERE shop=? AND key IN (SELECT value FROM json_each(?))";
+    const count=await first(c,"SELECT count(*) n FROM ("+filter+")",c.shop,packedKeys);
+    if(Number(count?.n)!==keys.length)throw new LiveError("다른 상점의 주문은 변경할 수 없습니다.",404);
+    const paid = data.ispaid ?? data.finbank ?? data.paied ?? "Y";
+    const result=await c.db.prepare("WITH chosen AS ("+filter+") UPDATE of_orders SET "+(status?"status":"ispaid")+"=?,revision=revision+1,updated_at=? WHERE shop=? AND (id IN (SELECT id FROM chosen) OR merged_into IN (SELECT id FROM chosen))")
+      .bind(c.shop,packedKeys,status??(paid==="N"?"N":"Y"),now(),c.shop).run();
+    const updated=Number(result.meta.changes);
     await audit(c, "orders:update", updated);
     return {
       updated,

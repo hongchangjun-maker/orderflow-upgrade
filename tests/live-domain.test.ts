@@ -62,7 +62,7 @@ test("live cart merges duplicate products and enforces the combined per-item cap
   rejectsInput(() => cartOf({ seqno: 1, qty: 1 }));
   rejectsInput(() => cartOf([{ seqno: 0, qty: 1 }]));
   rejectsInput(() =>
-    cartOf(Array.from({ length: 101 }, (_, i) => ({ seqno: i + 1, qty: 1 }))),
+    cartOf(Array.from({ length: 301 }, (_, i) => ({ seqno: i + 1, qty: 1 }))),
   );
 });
 

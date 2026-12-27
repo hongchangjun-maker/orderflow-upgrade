@@ -24,7 +24,7 @@ export async function liveRequest<T = Record<string, unknown>>(
     error?: { message?: string };
   };
   if (!response.ok)
-    throw new Error(result.error?.message ?? "요청을 처리하지 못했습니다.");
+    throw Object.assign(new Error(result.error?.message ?? "요청을 처리하지 못했습니다."),{status:response.status});
   return result.data;
 }
 export const operationId = () => crypto.randomUUID();

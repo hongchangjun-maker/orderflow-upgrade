@@ -20,26 +20,31 @@ import {
 export async function formDetail(
   c: LiveContext,
   id: number,
+  existing?: Doc,
 ): Promise<{
   setting: Doc;
   items: Doc[];
   payMethods: Doc[];
   deliveryMethods: Doc[];
 }> {
-  const form = await first(
+  const form = existing?.shop===c.shop && existing.id===id ? existing : await first(
     c,
     "SELECT * FROM of_forms WHERE shop=? AND id=?",
     c.shop,
     id,
   );
   if (!form) throw new LiveError("주문서를 찾을 수 없습니다.", 404);
-  const data = parse(form.data);
   const items = await query(
     c,
     "SELECT * FROM of_items WHERE shop=? AND form_id=? AND active=1 ORDER BY COALESCE(CAST(json_extract(data,'$.sort_index') AS INTEGER),id),id",
     c.shop,
     id,
   );
+  return formSnapshot(c,form,items);
+}
+export function formSnapshot(c:LiveContext,form:Doc,items:Doc[]) {
+  const data = parse(form.data);
+  const id = Number(form.id);
   return {
     setting: {
       ...data,
@@ -52,7 +57,7 @@ export async function formDetail(
       update_date: form.updated_at,
     },
     items: items.map((r) => ({
-      ...parse(r.data),
+      ...(typeof r.data==="object" ? obj(r.data) : parse(r.data)),
       seqno: r.id,
       cost: r.price,
       stock: r.stock,
@@ -104,8 +109,8 @@ export async function formList(c: LiveContext) {
 }
 export async function saveForm(c: LiveContext, data: Doc, id = 0, uniqueTemplate?: string) {
   const items = rows(data.items);
-  if (items.length > 100)
-    throw new LiveError("한 주문서의 품목은 최대 100종입니다.", 422);
+  if (items.length > 1000)
+    throw new LiveError("한 주문서의 품목은 최대 1,000종입니다.", 422);
   const clean: Doc = {
     ...data,
     title:
@@ -176,48 +181,34 @@ export async function saveForm(c: LiveContext, data: Doc, id = 0, uniqueTemplate
       .prepare("UPDATE of_items SET active=0 WHERE shop=? AND form_id=?")
       .bind(c.shop, key),
   );
-  for (const [position, raw] of items.entries()) {
+  const previous = id ? await query(c, "SELECT id,revision FROM of_items WHERE shop=? AND form_id=?", c.shop, key) : [];
+  const revisions = new Map(previous.map(row => [Number(row.id), Number(row.revision)]));
+  const seen = new Set<number>();
+  const batch = items.map((raw, position) => {
     const item = itemOf(raw);
     item.sort_index = position;
-    if (item.detail_html != null)
-      item.detail_html = cleanHtml(item.detail_html);
-    const existing = Number(raw.seqno ?? 0);
-    if (existing > 0 && id) {
-      const own = await first(
-        c,
-        "SELECT id,revision FROM of_items WHERE id=? AND shop=? AND form_id=?",
-        existing,
-        c.shop,
-        key,
-      );
-      if (!own)
-        throw new LiveError("다른 주문서의 품목을 사용할 수 없습니다.", 403);
-      checks.push({
-        sql: "EXISTS(SELECT 1 FROM of_items WHERE id=? AND shop=? AND revision=?)",
-        values: [existing, c.shop, raw.update_date ?? own.revision],
-      });
-      statements.push(
-        c.db
-          .prepare(
-            "UPDATE of_items SET data=?,price=?,stock=?,active=1,revision=revision+1 WHERE id=? AND shop=? AND form_id=?",
-          )
-          .bind(
-            JSON.stringify(item),
-            item.cost,
-            item.stock,
-            existing,
-            c.shop,
-            key,
-          ),
-      );
-    } else
-      statements.push(
-        c.db
-          .prepare(
-            "INSERT INTO of_items(shop,form_id,data,price,stock) VALUES(?,?,?,?,?)",
-          )
-          .bind(c.shop, key, JSON.stringify(item), item.cost, item.stock),
-      );
+    if (item.detail_html != null) item.detail_html = cleanHtml(item.detail_html);
+    const existing = id ? integer(raw.seqno || 0, 0, Number.MAX_SAFE_INTEGER) : 0;
+    if (existing && !revisions.has(existing))
+      throw new LiveError("다른 주문서의 품목을 사용할 수 없습니다.", 403);
+    if (existing && seen.has(existing)) throw new LiveError("중복 품목 번호입니다.",422);
+    seen.add(existing);
+    return {id:existing,revision:existing ? Number(raw.update_date ?? revisions.get(existing)) : 0,item};
+  });
+  // Keep each bound value small. All chunks, including the revision checks, commit together.
+  const groups: string[] = [];
+  for (let i=0;i<batch.length;i+=100) groups.push(JSON.stringify(batch.slice(i,i+100)));
+  for (const payload of groups) {
+    if (id) checks.push({
+      sql:"NOT EXISTS(SELECT 1 FROM json_each(?) j LEFT JOIN of_items i ON i.id=json_extract(j.value,'$.id') AND i.shop=? AND i.form_id=? WHERE (j.value->>'$.id')>0 AND (i.id IS NULL OR i.revision IS NOT (j.value->>'$.revision')))",
+      values:[payload,c.shop,key],
+    });
+    if (id) statements.push(c.db.prepare(
+      "UPDATE of_items SET data=json_extract(j.value,'$.item'),price=json_extract(j.value,'$.item.cost'),stock=json_extract(j.value,'$.item.stock'),active=1,revision=revision+1 FROM json_each(?) j WHERE of_items.id=json_extract(j.value,'$.id') AND shop=? AND form_id=?"
+    ).bind(payload,c.shop,key));
+    statements.push(c.db.prepare(
+      "INSERT INTO of_items(shop,form_id,data,price,stock) SELECT ?,?,json_extract(value,'$.item'),json_extract(value,'$.item.cost'),json_extract(value,'$.item.stock') FROM json_each(?) WHERE json_extract(value,'$.id')=0 ORDER BY CAST(key AS INTEGER)"
+    ).bind(c.shop,key,payload));
   }
   await transaction(c, statements, checks);
   await audit(c, "form", key);

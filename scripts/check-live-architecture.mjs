@@ -25,6 +25,8 @@ const owners = {
   'test-mode':'test-entry-config',
   accounts: "identity",
   forms: "catalog",
+  "market-desk":"seller-workflow",
+  "order-intake":"ordered-intake",
   "market-sheet": "market-catalog-provisioning",
   orders: "orders",
   customers: "ledger-customers",
@@ -74,7 +76,7 @@ function visit(name) {
   done.add(name);
 }
 for (const name of graph.keys()) visit(name);
-for (const directory of ["app/live-ui", "app/workspace", "app/sign-in", "app/order-sheet"])
+for (const directory of ["app/live-ui", "app/workspace", "app/sign-in", "app/order-sheet","app/market-desk"])
   for (const file of await readdir(resolve(root, directory))) {
     if (!file.endsWith(".tsx")) continue;
     const source = await readFile(resolve(root, directory, file), "utf8");

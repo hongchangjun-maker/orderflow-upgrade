@@ -1,9 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { operationId } from "../modules/live-client/client";
-import { getQuote, getSheet, sheetProfile, submitSheet, type Profile, type Quote, type Sheet } from "../modules/live-client/order-sheet";
+import { getQuote, sheetProfile, submitSheet, type Profile, type Quote } from "../modules/live-client/order-sheet";
+import { canFulfill, useShopping } from "./use-shopping";
+import { beginAttempt, completeAttempt } from "./sheet-memory";
+import { useSaleWindow, SaleNotice } from "./sale-window";
+import { useRecovery } from "./use-recovery";
 import { forgetSheetAddress, recallSheetAddress, rememberSheetAddress, type Address } from "../modules/live-client/sheet-address";
 import { Catalog, won } from "./catalog";
 import { PostcodePicker } from "./postcode-picker";
@@ -15,16 +19,23 @@ const digits = (value: string) => value.replace(/\D/gu, "").slice(0, 11);
 const message = (reason: unknown, fallback: string) => reason instanceof Error ? reason.message : fallback;
 
 export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
-  const [sheet, setSheet] = useState<Sheet | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const [catalogNotice, setCatalogNotice] = useState("");
-  const [reload, setReload] = useState(0);
-  const [cart, setCart] = useState<Record<number, number>>({});
+  const inFlight = useRef(false);
+  const { sheet, difference, cart, favorites, previous, receipt, notice, error: loadError,
+    retry, dispatch, setQuantity, toggleFavorite } = useShopping(token, inFlight);
+  const phase = useSaleWindow(sheet, difference);
+  const [policy, setPolicy] = useState("all");
+  const addWait = useCallback((id: number, qty: number) => {
+    setQuantity(id, qty);
+    setPolicy("wait");
+    dispatch({ type: "notice", message: "대기 상품을 담았습니다. 주문 시 재고가 있으면 구매하고, 부족하면 대기 신청됩니다." });
+  }, [setQuantity, dispatch]);
   const [recipient, setRecipient] = useState<Address>(emptyAddress);
   const [remember, setRemember] = useState(false);
   const [recallStatus, setRecallStatus] = useState("");
-  const [delivery, setDelivery] = useState("");
-  const [payment, setPayment] = useState("");
+  const [chosenDelivery, setDelivery] = useState("");
+  const [chosenPayment, setPayment] = useState("");
+  const delivery = sheet?.deliveryOptions.includes(chosenDelivery) ? chosenDelivery : sheet?.deliveryOptions[0] ?? "";
+  const payment = sheet?.paymentOptions.some(option => option.value === chosenPayment) ? chosenPayment : "";
   const [pickupTime, setPickupTime] = useState("");
   const [gift, setGift] = useState(false);
   const [senderMobile, setSenderMobile] = useState("");
@@ -37,59 +48,14 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
   const [quoteRefresh, refreshQuote] = useState(0);
   const [submitError, setSubmitError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const inFlight = useRef(false);
   const attempts = useRef(new Map<string, string>());
+  const forgetRejected = useCallback(() => attempts.current.clear(), []);
+  const recovery = useRecovery(token, submitting, forgetRejected);
   const detail = useRef<HTMLInputElement>(null);
 
   function updateAddress(key: keyof Address, value: string) {
     setRecipient((current) => ({ ...current, [key]: value }));
   }
-
-  useEffect(() => {
-    const controller = new AbortController();
-    let previous = "";
-    let loading = false;
-    async function refresh() {
-      if (loading || document.hidden || inFlight.current) return;
-      loading = true;
-      try {
-        const result = await getSheet(token, controller.signal);
-        if (controller.signal.aborted) return;
-        const snapshot = JSON.stringify(result);
-        setLoadError("");
-        if (snapshot === previous) return;
-        if (previous) {
-          setCatalogNotice("매장 정보가 변경되었습니다. 상품 수량과 결제 금액을 확인해 주세요.");
-          setCart(current => {
-            const next: Record<number, number> = {};
-            for (const item of result.items) {
-              const quantity = Math.min(current[item.id] ?? 0, item.stock, item.maxQty || 999);
-              if (quantity > 0 && quantity >= item.minQty) next[item.id] = quantity;
-            }
-            return next;
-          });
-          setPayment(current => result.paymentOptions.some(option => option.value === current) ? current : "");
-          setPricing(undefined);
-          refreshQuote(value => value + 1);
-        }
-        previous = snapshot;
-        setSheet(result);
-        setDelivery(current => result.deliveryOptions.includes(current) ? current : result.deliveryOptions[0] ?? "");
-      } catch (reason) {
-        if (!controller.signal.aborted) setLoadError(message(reason, "주문서를 불러오지 못했습니다."));
-      } finally {
-        loading = false;
-      }
-    }
-    void refresh();
-    document.addEventListener("visibilitychange", refresh);
-    const timer = setInterval(refresh, 30000);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [token, reload]);
 
   useEffect(() => {
     let active = true;
@@ -137,21 +103,29 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
     pickup_time: homeDelivery ? "" : pickupTime,
     delivery_gbn: delivery,
   };
+  const shortages = selected.filter(item => !canFulfill(item, cart[item.id]));
+  // A change elsewhere in the catalog must not invalidate the buyer's quote.
   const priceInput = sheet && items.length && payment && delivery ? JSON.stringify({
-    items, ...destination, pay_gbn: payment, point_used: requestedPoints,
-    mobile: new RegExp(`^${phonePattern}$`, "u").test(buyerMobile) ? buyerMobile : undefined,
+    prices: selected.map(item => [item.price, canFulfill(item, cart[item.id])]),
+    minimum: sheet.minOrderAmount,
+    terms: sheet.options,
+    shippingFee: "shippingFee" in sheet ? sheet.shippingFee : undefined,
+    request: {
+      items, ...destination, pay_gbn: payment, point_used: requestedPoints, stock_policy: policy,
+      mobile: new RegExp(`^${phonePattern}$`, "u").test(buyerMobile) ? buyerMobile : undefined,
+    },
   }) : "";
 
   useEffect(() => {
     if (!priceInput) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      getQuote(token, JSON.parse(priceInput), controller.signal).then((result) => {
+      getQuote(token, JSON.parse(priceInput).request, controller.signal).then((result) => {
         if (!controller.signal.aborted) setPricing({ input: priceInput, result });
       }).catch((reason) => {
         if (!controller.signal.aborted) setPricing({ input: priceInput, error: message(reason, "주문 금액을 확인하지 못했습니다.") });
       });
-    }, 250);
+    }, 400);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [token, priceInput, quoteRefresh]);
 
@@ -159,12 +133,13 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
 
   async function placeOrder(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (inFlight.current || !price?.result || loadError) return;
+    if (inFlight.current || recovery.blocked || !price?.result || loadError || phase !== "open") return;
     const fields = new FormData(event.currentTarget);
     const buyerName = gift ? String(fields.get("sender_name") ?? "") : recipient.name;
     const cashReceipt = String(fields.get("cash_receipt_no") ?? "").replace(/\D/gu, "");
     const payload = {
       ...destination, items, cust_name: buyerName, mobile: buyerMobile, pay_gbn: payment, point_used: requestedPoints, max_total: price.result.total,
+      stock_policy: policy,
       postal: homeDelivery ? recipient.postal : "",
       memo: fields.get("memo"),
       delivery_memo: fields.get("delivery_memo"),
@@ -177,14 +152,15 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
       consent: fields.has("consent"),
     };
     const fingerprint = JSON.stringify(payload);
-    const idempotencyKey = attempts.current.get(fingerprint) ?? operationId();
-    attempts.current.set(fingerprint, idempotencyKey);
     inFlight.current = true;
     setSubmitting(true);
     setSubmitError("");
+    recovery.reset();
     try {
-      const order = await submitSheet(token, { ...payload, idempotencyKey });
-      if (!/^[a-f\d-]{36}$/u.test(order.key)) throw new Error("주문 확인 링크를 읽지 못했습니다.");
+      const idempotencyKey = await beginAttempt(token, fingerprint, attempts.current.get(fingerprint) ?? operationId());
+      attempts.current.set(fingerprint, idempotencyKey);
+      const order = await submitSheet(token, { ...payload, idempotencyKey },recovery.progress);
+      completeAttempt(token, order.key, cart);
       if (remember && homeDelivery && !gift) {
         await rememberSheetAddress(token, recipient).catch(() => {});
       } else if (!remember) {
@@ -197,13 +173,14 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
       refreshQuote((value) => value + 1);
       setSubmitting(false);
       inFlight.current = false;
+      void recovery.recover();
     }
   }
 
   if (!sheet) return <main className="order-sheet">
     <header className="sheet-header"><p>ORDERFLOW</p><h1>상품 주문서</h1></header>
     <section className="sheet-panel">
-      {loadError ? <><p role="alert">{loadError}</p><button type="button" onClick={() => { setLoadError(""); setReload((value) => value + 1); }}>다시 불러오기</button></> : <p role="status">주문서를 불러오는 중…</p>}
+      {loadError ? <><p role="alert">{loadError}</p><button type="button" onClick={retry}>다시 불러오기</button></> : <p role="status">주문서를 불러오는 중…</p>}
       {demo && <Link className="sheet-link" href="/order-sheet">테스트 주문서 열기</Link>}
     </section>
   </main>;
@@ -214,15 +191,25 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
     <header className="sheet-header">
       <p>{sheet.shopName}</p>
       <h1>{sheet.title}</h1>
-      {demo && <Link href="/replica/orders" prefetch={false}>테스트 매장 주문 관리</Link>}
+      {demo && <nav className="sheet-actions" aria-label="판매자 관리">
+        <Link href="/replica/orders" prefetch={false}>테스트 매장 주문 관리</Link>
+        <Link href="/market-desk" prefetch={false}>판매 상황판</Link>
+      </nav>}
     </header>
-    {loadError && <p role="alert">{loadError}</p>}
-    {catalogNotice && <p role="status">{catalogNotice}</p>}
+    <SaleNotice sheet={sheet} phase={phase} difference={difference} />
+    {loadError && <p role="alert">{loadError} <button type="button" onClick={retry}>다시 불러오기</button></p>}
+    {(receipt || Boolean(Object.keys(previous).length)) && <div className="sheet-actions sheet-last">
+      {Boolean(Object.keys(previous).length) && <button type="button" onClick={() => dispatch({ type: "restore" })}>지난 주문 다시 담기</button>}
+      {receipt && <a className="sheet-link" href={`/receipt/${receipt}`}>최근 주문 접수증 보기</a>}
+    </div>}
+    {notice && <p className="sheet-payment-guide" role="status">{notice}</p>}
+    {recovery.unresolved && <div className="sheet-window" role="status">{recovery.status} <button type="button" onClick={() => void recovery.recover()}>접수 여부 확인</button></div>}
+    {!submitting && !recovery.unresolved && recovery.status && <p role="alert">{recovery.status}</p>}
     {sheet.notice && <section className="sheet-notice" aria-labelledby="sheet-notice">
       <h2 id="sheet-notice">공지사항</h2><p>{sheet.notice}</p>
     </section>}
     <div className="sheet-layout">
-      <Catalog items={sheet.items} cart={cart} setQuantity={(id, quantity) => setCart((current) => ({ ...current, [id]: quantity }))} />
+      <Catalog items={sheet.items} cart={cart} setQuantity={setQuantity} favorites={favorites} toggleFavorite={toggleFavorite} addWait={addWait} />
       <div className="sheet-side">
         {profile && !profile.authenticated && <form className="sheet-panel" onSubmit={async (event) => {
           event.preventDefault();
@@ -245,9 +232,24 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
         <form className="sheet-checkout" onSubmit={placeOrder}>
           <section className="sheet-panel sheet-summary" aria-labelledby="sheet-summary">
             <h2 id="sheet-summary">상품 및 가격</h2>
+            {notice && <p className="sheet-payment-guide">{notice}</p>}
             {selected.length ? <ul className="sheet-cart">{selected.map((item) =>
-              <li key={item.id}><span>{item.name} × {cart[item.id]}</span><strong>{won(item.price * cart[item.id])}</strong></li>)}</ul> : <p className="sheet-secondary">선택한 상품이 여기에 표시됩니다.</p>}
+              <li key={item.id}>
+                <span>{item.name} × {cart[item.id]}{!canFulfill(item, cart[item.id]) && <small className="sheet-stock">재고 부족</small>}</span>
+                <strong>{won(item.price * cart[item.id])}</strong>
+                <button type="button" aria-label={`${item.name} 장바구니에서 빼기`} onClick={() => setQuantity(item.id, 0)}>×</button>
+              </li>)}</ul> : <p className="sheet-secondary">선택한 상품이 여기에 표시됩니다.</p>}
             <p className="sheet-total"><span>상품 합계</span><strong>{won(subtotal)}</strong></p>
+            {shortages.length > 0 && <div className="sheet-adjust">
+              <p>담은 상품 중 {shortages.length}종의 재고가 부족합니다. 재고에 맞추면 수량이 줄고 품절 상품은 빠집니다.</p>
+              <button type="button" onClick={() => dispatch({ type: "adjust" })}>남은 재고에 맞추기</button>
+            </div>}
+            <label>주문 시 재고가 부족하면<select value={policy} onChange={event => setPolicy(event.target.value)}>
+              <option value="all">전체 주문 중단</option>
+              <option value="available">부족한 품목을 빼고 주문</option>
+              <option value="wait">가능한 상품 주문 후 나머지 대기 신청</option>
+            </select></label>
+            {policy === "wait" && <p className="sheet-secondary">접수할 때 수량이 충분하면 구매로 처리됩니다. 부족한 상품은 대기 신청되며 재고 확보를 보장하지 않습니다.</p>}
             <label>요청사항<textarea name="memo" maxLength={1000} rows={2} /></label>
           </section>
           <section className="sheet-panel" aria-labelledby="sheet-delivery">
@@ -300,13 +302,18 @@ export function OrderSheet({ token, demo }: { token: string; demo: boolean }) {
             </label>}
             {payment === "prepay" && profile?.authenticated && <p>선결제 잔액 {won(profile.prepayBalance ?? 0)}</p>}
             <label className="sheet-check"><input name="consent" type="checkbox" required /> 주문 이행에 필요한 이름, 연락처, 배송지 등의 수집·이용에 동의합니다.</label>
-            {price?.error && <p role="alert">{price.error}</p>}
+            {price?.error && <p role="alert">{price.error} <button type="button" onClick={() => { setPricing(undefined); refreshQuote(value => value + 1); retry(); }}>금액 다시 확인</button></p>}
+            {Boolean(price?.result?.excluded?.length) && <p className="sheet-payment-guide">{policy === "wait" ? "대기 예정" : "주문 제외 예정"} · {price?.result?.excluded?.join(", ")}</p>}
             {submitError && <p role="alert">{submitError}</p>}
             <p className="sheet-total" aria-live="polite"><span>총합계금액</span><strong>{price?.result ? won(price.result.total) : "—"}</strong></p>
             {price?.result ? <p className="sheet-secondary">배송비 {won(price.result.fee)}{price.result.point_used ? ` · 포인트 ${price.result.point_used.toLocaleString("ko-KR")}점 사용` : ""}</p> :
               <p className="sheet-secondary">{priceInput && !price ? "금액을 확인하는 중…" : "상품과 결제방법을 선택하면 금액을 확인합니다."}</p>}
             {loadError && <p role="alert">{loadError}</p>}
-            <button className="sheet-primary" type="submit" disabled={submitting || !price?.result || Boolean(loadError)}>{submitting ? "주문 접수 중…" : "주문서 제출"}</button>
+            {submitting && <p className="sheet-payment-guide" role="status">{recovery.status || "접수 결과를 기다리고 있습니다. 이 화면을 그대로 두세요."}</p>}
+            {recovery.unresolved && <p>{recovery.status} <button type="button" onClick={() => void recovery.recover()}>접수 다시 확인</button></p>}
+            <button className="sheet-primary" type="submit" disabled={submitting || recovery.blocked || !price?.result || Boolean(loadError) || phase !== "open"}>
+              {submitting ? "주문 접수 중…" : phase === "soon" ? "주문 시작 전" : phase === "paused" ? "판매 일시 중지" : phase === "closed" ? "주문 마감" : price?.result?.waitOnly ? "대기 신청하기" : "주문서 제출"}
+            </button>
           </section>
         </form>
       </div>

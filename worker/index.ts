@@ -1,6 +1,7 @@
 /** Cloudflare Worker entry point for the vinext-starter template. */
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
+import { resumeIntakes } from '../app/modules/live/order-intake';
 import { runRecurring } from "../app/modules/live/operations";
 import {REPLICA_ASSET_VERSION} from "../app/modules/live/release";
 
@@ -56,7 +57,7 @@ const worker = {
     }
     if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method)) {
       const size = Number(request.headers.get("content-length") ?? "0");
-      const maxSize=(url.pathname.startsWith("/api/replica/")&&/upload|\/logo$/u.test(url.pathname)||/^\/api\/live-public\/chat\/[a-f\d]{32}\/upload$/u.test(url.pathname))?10_100_000:65_536;
+      const maxSize=(url.pathname.startsWith("/api/replica/")&&/upload|\/logo$/u.test(url.pathname)||/^\/api\/live-public\/chat\/[a-f\d]{32}\/upload$/u.test(url.pathname))?10_100_000:(url.pathname==="/api/replica/market-desk"||url.pathname.startsWith("/api/replica/urlorders/setting/"))?1_500_000:65_536;
       if (!Number.isFinite(size) || size > maxSize) return secureResponse(Response.json({ error: "요청 내용이 너무 큽니다." }, { status: 413 }), url.pathname);
       const origin = request.headers.get("origin");
       if (origin && origin !== url.origin) return secureResponse(Response.json({ error: "허용되지 않은 요청 출처입니다." }, { status: 403 }), url.pathname);
@@ -83,6 +84,8 @@ const worker = {
     }
   },
   async scheduled(_controller: ScheduledController, env: WorkerEnv, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(resumeIntakes(env.DB));
+    if(_controller.cron==='* * * * *' && env.ENVIRONMENT==='staging')return;
     ctx.waitUntil(runRecurring(env.DB).catch(error=>console.error(JSON.stringify({event:"recurring_failed",message:String(error).slice(0,200)}))));
     const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
     ctx.waitUntil(

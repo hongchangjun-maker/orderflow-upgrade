@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { liveRequest,liveUpload } from "../modules/live-client/client";
 type Detail = {
-  orderNo?: number;
+  orderNo?: number; ticket?:number; revision?:number; waitOnly?:boolean; waiting?:boolean; excluded?:string[];
   status?: string;
   ispaid?: string;
   total?: number;
@@ -29,12 +29,13 @@ export function PublicDetail({ kind, token }: { kind: string; token: string }) {
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const reading=useRef(false);
+  const revision=useRef<number|undefined>(undefined);
   const load = useCallback(async (signal?:AbortSignal) => {
     if(reading.current)return;
     reading.current=true;
     try {
-      const next=await liveRequest<Detail>(`/api/live-public/${kind}/${token}`,undefined,{signal});
-      if(!signal?.aborted)setData(next);
+      const next=await liveRequest<Detail>(`/api/live-public/${kind}/${token}${kind==="receipt"&&revision.current?"?revision="+revision.current:""}`,undefined,{signal});
+      if(!signal?.aborted){revision.current=next.revision;setError('');setData(old=>({...next,items:next.items??old?.items}));}
     } catch (e) {
       if(!signal?.aborted)setError(e instanceof Error ? e.message : "불러오지 못했습니다.");
     }finally{
@@ -89,8 +90,11 @@ export function PublicDetail({ kind, token }: { kind: string; token: string }) {
       ) : kind === "receipt" ? (
         <>
           <h2>
-            {data.shopName} · 주문 #{data.orderNo}
+            {data.shopName} · {data.waitOnly?'품절 대기 신청':'주문 #'+data.orderNo}
           </h2>
+          {data.ticket&&<p>접수 번호 {data.ticket}</p>}
+          {!!data.excluded?.length&&<p>{data.waiting?'대기 신청':'주문 제외'} · {data.excluded.join(', ')}</p>}
+          {data.waitOnly?<p>주문과 결제는 발생하지 않았습니다. 재입고 시 판매자가 순서대로 확인합니다.</p>:<>
           <p>
             처리 상태:{" "}
             {
@@ -121,7 +125,7 @@ export function PublicDetail({ kind, token }: { kind: string; token: string }) {
           <button disabled={busy} onClick={() => send({})}>
             매장에 문의하기
           </button>
-          <button onClick={() => window.print()}>주문서 인쇄</button>
+          <button onClick={() => window.print()}>주문서 인쇄</button></>}
         </>
       ) : kind === "chat" ? (
         <>

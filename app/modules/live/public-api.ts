@@ -1,3 +1,6 @@
+import { waitUntil } from "cloudflare:workers";
+import { enqueue,lookup,drain,publicTicket } from "./order-intake";
+import { marketTimes,catalogState } from "./catalog-rules";
 import { getD1 } from "../../lib/data";
 import { scopedFingerprint } from "../../lib/security";
 import {
@@ -10,21 +13,24 @@ import { LiveError, obj, publicNotice, text, type Doc } from "./domain";
 import { formDetail } from "./forms";
 import { createLiveOrder } from "./orders";
 import { customerProfile,verifiedCustomer } from "./customer-access";
-import { quoteOrder } from "./order-quote";
+import { quoteFromSnapshot,quoteSnapshot } from "./order-quote";
 import { amountDue,paymentOptions } from "./pricing";
 import { cleanHtml } from "./html";
 import { upload } from "./media";
 import { failure, readInput, success } from "./router";
 import { now, parse, transaction, type LiveContext } from "./store";
 export async function publicApi(request: Request) {
-  // Only this endpoint has a required durable idempotency key. Never replay
-  // arbitrary chat messages, uploads, money operations or seller mutations.
-  const safeOrder=request.method==='POST'&&/^\/api\/live-public\/form\/[a-f\d]{32}$/u.test(new URL(request.url).pathname);
+  // Retry only read-only previews/status or admissions protected by durable
+  // request IDs. Never replay arbitrary uploads, payments or seller mutations.
+  const safeOrder=request.method==='POST'&&/^\/api\/live-public\/form\/[a-f\d]{32}(?:\/(?:enqueue|recover|quote))?$/u.test(new URL(request.url).pathname);
   for(let attempt=0;;attempt++){
     const response=await publicApiOnce(safeOrder?request.clone() as Request:request);
-    if(!safeOrder||response.status!==503||attempt>=2)return response;
+    if(!safeOrder||response.status!==503||attempt>=2){
+      if(attempt)response.headers.set("X-OrderFlow-Retries",String(attempt));
+      return response;
+    }
     await response.body?.cancel();
-    await new Promise(resolve=>setTimeout(resolve,12000+attempt*3000+Math.floor(Math.random()*4000)));
+    await new Promise(resolve=>setTimeout(resolve,12000+attempt*3000+Math.floor(Math.random()*6000)));
   }
 }
 async function publicApiOnce(request: Request) {
@@ -46,7 +52,12 @@ async function publicApiOnce(request: Request) {
       const token = parts[1];
       if (!/^[a-f\d]{32}$/u.test(token))
         throw new LiveError("유효하지 않은 주문서입니다.", 404);
-      const form = await db
+      const recovery=parts[2]==="recover"&&request.method==="POST";
+      const requestId=text(data.idempotencyKey,120);
+      if(recovery&&!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/iu.test(requestId))throw new LiveError("접수 확인 번호를 확인해 주세요.",422);
+      const recovered=recovery ? await publicTicket(db,token,requestId) : undefined;
+      const quote=parts[2]==="quote"&&request.method==="POST";
+      const form:Doc|null = recovered ? {id:recovered.formId,shop:recovered.shop} : quote ? await quoteSnapshot(db,token,data) : await db
         .prepare(
           "SELECT f.*,s.name,s.settings FROM of_forms f JOIN of_shops s ON s.id=f.shop WHERE f.token=? AND f.active=1",
         )
@@ -61,10 +72,26 @@ async function publicApiOnce(request: Request) {
         permissions: {},
         origin: url.origin,
       };
+      const formId=Number(form.id);
+      const processQueue=async()=>{
+        const started=Date.now();
+        for(let n=0;n<8&&Date.now()-started<14000;n++){
+          if(await drain(c,formId)<16)break;
+        }
+      };
+      if(recovered){
+        const {state}=recovered;
+        if(state?.pending&&state.position<=16)waitUntil(processQueue());
+        return success(state??{});
+      }
       const customer=await verifiedCustomer(db,request,c.shop);
       if(customer)c.actor=`customer:${customer.mobile}`;
       if (request.method === "GET") {
-        const detail = await formDetail(c, Number(form.id));
+        if(url.searchParams.get("revision")===String(form.revision)){
+          const inventory=await db.prepare("SELECT id,stock FROM of_items WHERE shop=? AND form_id=? AND active=1").bind(c.shop,form.id).raw();
+          return success({inventory,serverTime:Date.now()});
+        }
+        const detail = await formDetail(c, formId,form);
         const shop = obj(parse(form.settings).shop);
         let category = "";
         const products = detail.items.flatMap((item) => {
@@ -76,8 +103,9 @@ async function publicApiOnce(request: Request) {
           return [{ item, category: text(item.category, 120) || category }];
         });
         return success({
-          id: form.id,
+          id: form.id,revision:detail.setting.revision,
           token,
+          ...marketTimes(detail.setting),serverTime:Date.now(),paused:detail.setting.paused===true,
           title: detail.setting.title,
           notice: publicNotice(detail.setting),
           shopName: form.name,
@@ -121,7 +149,7 @@ async function publicApiOnce(request: Request) {
             })),
         });
       }
-      if(parts[2]==='quote')return success(await quoteOrder(c,Number(form.id),data));
+      if(quote)return success(await quoteFromSnapshot(c,form,data));
       if (data.consent !== true)
         throw new LiveError(
           "주문 이행을 위한 개인정보 수집에 동의해 주세요.",
@@ -147,6 +175,30 @@ async function publicApiOnce(request: Request) {
           "요청이 많습니다. 잠시 후 다시 시도해 주세요.",
           429,
         );
+      const settings=parse(form.data);
+      if(parts[2]==="enqueue"||settings.template==="market-20261201"||data.stock_policy==="wait"){
+        if(parts[2]==="enqueue"&&!/^[a-f0-9-]{36}$/iu.test(requestId))throw new LiveError("접수 식별자가 올바르지 않습니다.",422);
+        if(settings.paused===true||catalogState(settings).status!=="LIVE")throw new LiveError("주문 접수 기간이 아닙니다.",409);
+        const ticket=await enqueue(c,formId,data);
+        if(parts[2]==="enqueue"){
+          // A single head starts the drain. Followers use their position
+          // to stagger reads instead of each starting another writer.
+          if(ticket.pending&&ticket.position<=1)waitUntil(processQueue());
+          return success(ticket);
+        }
+        // Keep the original synchronous response for old apps.
+        for(let attempt=0;attempt<50;attempt++){
+          if(ticket.pending)await drain(c,formId);
+          const state=await lookup(c,formId,requestId);
+          if(state?.key){
+            const order=await db.prepare("SELECT id FROM of_orders WHERE key=? AND shop=?").bind(state.key,c.shop).first<Doc>();
+            return success({key:state.key,orderNo:order?.id,replayed:ticket.replayed});
+          }
+          if(state?.error)throw new LiveError(state.error,state.status,state.code);
+          await new Promise(resolve=>setTimeout(resolve,250+Math.random()*200));
+        }
+        throw new LiveError("접수 확인 중입니다. 같은 주문으로 다시 확인해 주세요.",503);
+      }
       return success(await createLiveOrder(c, Number(form.id), data));
     }
     if (parts[0] === "receipt") {
@@ -159,6 +211,10 @@ async function publicApiOnce(request: Request) {
         )
         .bind(key)
         .first<Doc>();
+      if(!order&&request.method==="GET"){
+        const waiting=await db.prepare("SELECT w.title,w.qty,w.state,s.name FROM of_waitlist w JOIN of_shops s ON w.shop=s.id WHERE receipt=? ORDER BY w.id").bind(key).all<Doc>();
+        if(waiting.results.length)return success({waitOnly:true,waiting:true,shopName:waiting.results[0].name,total:0,items:[],excluded:waiting.results.map(r=>r.title+" × "+r.qty+(r.state==="contacted"?" (연락 완료)":""))});
+      }
       if (!order) throw new LiveError("주문을 찾을 수 없습니다.", 404);
       const c: LiveContext = {
         db,
@@ -172,13 +228,16 @@ async function publicApiOnce(request: Request) {
         const room = await openCustomerRoom(c, key);
         return success({ url: `/contact/${room.token}` });
       }
-      const items = await db
+      const info=parse(order.data);
+      const unchanged=url.searchParams.get("revision")===String(order.revision);
+      const items = unchanged?{results:undefined}:await db
         .prepare(
           "SELECT name,unit,quantity,price FROM of_order_items WHERE order_id=?",
         )
         .bind(order.id)
         .all();
       return success({
+        revision:order.revision,excluded:info.excluded,waiting:info.waiting, ticket:info.ticket,
         orderNo: order.id,
         status: order.status,
         ispaid: order.ispaid,

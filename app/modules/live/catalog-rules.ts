@@ -37,6 +37,9 @@ function instantOf(value: unknown) {
   return Number.isFinite(result) ? result : null;
 }
 
+export function marketTimes(form:Doc){
+  return {openAt:instantOf(form.open_at)??minuteOf(form.open_date,form.open_time)??undefined,closeAt:instantOf(form.close_at)??minuteOf(form.expire_date,form.expire_time,true)??undefined};
+}
 export function catalogState(
   form: Doc,
   at = new Date(),
